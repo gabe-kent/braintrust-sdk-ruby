@@ -12,9 +12,10 @@ This guide explains how to create evaluators that integrate with the Braintrust 
 6. [Rails Integration](#rails-integration)
 7. [CORS Configuration](#cors-configuration)
 8. [Authentication](#authentication)
-9. [SSE Streaming](#sse-streaming)
-10. [Connecting to Braintrust](#connecting-to-braintrust)
-11. [Troubleshooting](#troubleshooting)
+9. [Security](#security)
+10. [SSE Streaming](#sse-streaming)
+11. [Connecting to Braintrust](#connecting-to-braintrust)
+12. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -790,6 +791,134 @@ rescue
   false
 end
 ```
+
+---
+
+## Security
+
+This section covers the security model for remote eval servers and how to properly protect your endpoint. For a detailed explanation of how Braintrust's security layers work, see [REMOTE_EVALS_ARCHITECTURE.md](./REMOTE_EVALS_ARCHITECTURE.md#security-considerations).
+
+### Security Model Overview
+
+Remote eval authentication has multiple security layers:
+
+| Security Layer | What It Protects Against | Enforced By |
+|----------------|-------------------------|-------------|
+| **Token-to-org binding** | Someone with a different org's token trying to access your org | Braintrust API |
+| **Org restriction** (optional) | Defense-in-depth for multi-org tokens or internal access control | Your server |
+| **CORS** | Browser-based cross-origin attacks | Browser |
+| **HTTPS** | Token interception in transit | TLS |
+
+### Primary Protection: Token-to-Org Binding
+
+The Braintrust API validates that a token has access to the specified organization during login. **You cannot spoof the `x-bt-org-name` header** because the Braintrust API only returns organizations the token actually has access to.
+
+When you call `Braintrust::State.new` with `blocking_login: true`, the SDK:
+1. Calls the Braintrust login API with the provided token
+2. Receives a list of organizations the token has access to
+3. Looks for the specified `org_name` in that list
+4. **Raises an error if the org is not found**
+
+```ruby
+# This will fail if the token doesn't have access to "your-org"
+state = Braintrust::State.new(
+  api_key: attacker_token,
+  org_name: "your-org",  # Attacker can't access this org
+  blocking_login: true
+)
+# => Braintrust::Error: "Organization 'your-org' not found. Available: attacker-org"
+```
+
+### Defense-in-Depth: Server-Side Org Restriction
+
+While token-to-org binding provides primary security, you should also implement server-side org restriction. This is built into the Ruby SDK:
+
+```ruby
+# Using DevServer.run
+Braintrust::DevServer.run(
+  evaluators: evaluators,
+  host: "0.0.0.0",
+  port: 8300,
+  org_name: "your-org-name"  # 👈 Restricts to your org only
+)
+
+# Using DevServer.build_app (for Puma config or Rails mounting)
+app = Braintrust::DevServer.build_app(
+  evaluators,
+  org_name: "your-org-name"  # 👈 Restricts to your org only
+)
+```
+
+### Production Configuration
+
+For production deployments, use environment variables:
+
+```ruby
+# config.ru
+require_relative "lib/evaluators"
+
+# Load org name from environment
+allowed_org = ENV.fetch("BRAINTRUST_ALLOWED_ORG") do
+  raise "BRAINTRUST_ALLOWED_ORG environment variable is required"
+end
+
+app = Braintrust::DevServer.build_app(
+  load_evaluators,
+  org_name: allowed_org
+)
+
+run app
+```
+
+```bash
+# Start with org restriction
+BRAINTRUST_ALLOWED_ORG="your-org-name" bundle exec puma -C puma.rb
+```
+
+### Custom Authorization Middleware
+
+If you need custom authorization logic, you can implement your own middleware:
+
+```ruby
+class OrgRestrictionMiddleware
+  ALLOWED_ORG = ENV["BRAINTRUST_ALLOWED_ORG"]
+
+  def initialize(app)
+    @app = app
+  end
+
+  def call(env)
+    request = Rack::Request.new(env)
+    
+    # Skip auth for non-protected paths
+    unless ["/list", "/eval"].include?(request.path)
+      return @app.call(env)
+    end
+
+    org_name = request.get_header("HTTP_X_BT_ORG_NAME")
+    
+    if ALLOWED_ORG && org_name != ALLOWED_ORG
+      return [
+        403,
+        { "Content-Type" => "application/json" },
+        [{ error: "Organization '#{org_name}' is not allowed" }.to_json]
+      ]
+    end
+
+    @app.call(env)
+  end
+end
+```
+
+### Security Best Practices
+
+| Practice | Implementation |
+|----------|----------------|
+| **Enable org restriction** | Pass `org_name:` to `DevServer.run` or `DevServer.build_app` |
+| **Use HTTPS in production** | Configure your reverse proxy (nginx, etc.) with TLS |
+| **Bind to localhost for dev** | Use `host: "127.0.0.1"` (the default) |
+| **Environment variables** | Use `ENV.fetch("BRAINTRUST_ALLOWED_ORG")` |
+| **Network restrictions** | Use firewall rules, VPN, or IP allowlists |
 
 ---
 

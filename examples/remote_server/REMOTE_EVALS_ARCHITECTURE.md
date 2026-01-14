@@ -12,14 +12,15 @@ This document provides a detailed technical explanation of how Remote Evaluation
 6. [SSE Streaming Events](#sse-streaming-events)
 7. [Data Flow Details](#data-flow-details)
 8. [Error Handling](#error-handling)
-9. [Setup and Configuration](#setup-and-configuration)
-10. [Implementation Checklist](#implementation-checklist)
+9. [Security Considerations](#security-considerations)
+10. [Setup and Configuration](#setup-and-configuration)
+11. [Implementation Checklist](#implementation-checklist)
 
 ---
 
 ## Overview
 
-Remote Evaluations allow you to run Ruby (or Python) evaluation code directly from the Braintrust Playground. The architecture consists of three main components:
+Remote Evaluations allow you to run evaluation code on your own infrastructure while using the Braintrust Playground for iteration, comparison, and analysis. The architecture consists of three main components:
 
 1. **Braintrust Playground** (Browser UI) - The client that initiates evaluations
 2. **Your Evaluation Server** (Ruby/Python) - Hosts your evaluator definitions
@@ -252,23 +253,21 @@ Authentication happens in multiple stages with token forwarding:
 
 ### CORS Origin Validation
 
-The dev server validates that requests come from allowed origins:
+The dev server must validate that requests come from allowed Braintrust origins:
 
-```ruby
-# Allowed Origins (Ruby)
-ALLOWED_ORIGINS = [
-  "https://www.braintrust.dev",
-  "https://www.braintrustdata.com"
-]
+**Allowed Origins:**
+- `https://www.braintrust.dev` (production)
+- `https://www.braintrustdata.com` (production)
 
-ALLOWED_PATTERNS = [
-  /\Ahttps:\/\/.*\.preview\.braintrust\.dev\z/,
-  /\Ahttps:\/\/.*\.vercel\.app\z/
-]
+**Allowed Patterns:**
+- `https://*.preview.braintrust.dev` (preview environments)
+- `https://*.vercel.app` (Vercel deployments)
 
-# Also allows localhost for development
-# http://localhost:* and http://127.0.0.1:*
-```
+**Development:**
+- `http://localhost:*` (any port)
+- `http://127.0.0.1:*` (any port)
+
+Your server should check the `Origin` header against these values and return appropriate CORS headers for allowed origins.
 
 ---
 
@@ -561,33 +560,143 @@ data:
 
 ---
 
+## Security Considerations
+
+When exposing a remote eval server, it's important to understand the security model and how to protect your endpoint.
+
+### Security Layers
+
+Remote eval authentication has multiple security layers:
+
+| Security Layer | What It Protects Against | Enforced By |
+|----------------|-------------------------|-------------|
+| **Token-to-org binding** | Someone with a different org's token trying to access your org | Braintrust API |
+| **Org restriction** (optional) | Defense-in-depth for multi-org tokens or internal access control | Your server |
+| **CORS** | Browser-based cross-origin attacks | Browser |
+| **HTTPS** | Token interception in transit | TLS |
+
+### Primary Security: Token-to-Org Binding
+
+The most important security layer is enforced by the Braintrust API itself. When your server receives a request and calls the Braintrust login API, **the token is validated against the specified org**:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│            ATTACK SCENARIO: Spoofing x-bt-org-name Header                   │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  Attacker tries to access your server by spoofing the org header:
+
+  Request:
+    x-bt-org-name: "your-org"          ← Spoofed to match your org
+    x-bt-auth-token: "sk-attacker..."  ← Their own valid token
+
+       │
+       ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Your Server: Calls Braintrust login API                            │
+  │                                                                     │
+  │  POST /api/apikey/login                                             │
+  │  Authorization: Bearer sk-attacker...                               │
+  └──────────────────────────────┬──────────────────────────────────────┘
+                                 │
+                                 ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Braintrust API Response:                                           │
+  │                                                                     │
+  │  {                                                                  │
+  │    "org_info": [                                                    │
+  │      { "name": "attacker-org", "id": "..." }  ← Only THEIR orgs     │
+  │    ]                                                                │
+  │  }                                                                  │
+  └──────────────────────────────┬──────────────────────────────────────┘
+                                 │
+                                 ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Your Server: Tries to find "your-org" in org_info list             │
+  │                                                                     │
+  │  ❌ "Organization 'your-org' not found. Available: attacker-org"    │
+  │                                                                     │
+  │  → Login fails → 401 Unauthorized                                   │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+**Key insight**: An attacker cannot simply spoof the `x-bt-org-name` header. The Braintrust API returns only the organizations that the token has access to. If the token doesn't have access to the specified org, login fails.
+
+### What About CORS?
+
+CORS is **only enforced by browsers**. A direct HTTP request (curl, Postman, server-to-server) bypasses CORS entirely. However, the token-to-org binding still applies:
+
+| Attack Vector | Protection |
+|---------------|------------|
+| Browser-based (different origin) | ✅ CORS blocks |
+| Browser-based (from Braintrust, different org) | ✅ Token-to-org validation blocks |
+| Direct HTTP with spoofed org header | ✅ Token-to-org validation blocks |
+| Direct HTTP with their own org (multi-org token) | ⚠️ Only org restriction blocks this |
+
+### Defense-in-Depth: Server-Side Org Restriction
+
+While token-to-org binding provides primary security, you should also implement **server-side org restriction** as defense-in-depth. This protects against edge cases like:
+
+1. **Multi-org API keys**: If someone has an API key with access to multiple orgs (including yours)
+2. **Internal access control**: Restrict which users within your org can use the server
+3. **Belt and suspenders**: Defense-in-depth is always good practice
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    WITH ORG RESTRICTION ENABLED                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────┐                         ┌─────────────────┐
+  │  Your Org       │                         │  Other Org      │
+  └────────┬────────┘                         └────────┬────────┘
+           │                                           │
+           │  x-bt-org-name: "your-org"                │  x-bt-org-name: "other-org"
+           ▼                                           ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Authorization Middleware (allowed_org: "your-org")                 │
+  │                                                                     │
+  │   "your-org" == "your-org" → ✅ 200 OK                              │
+  │   "other-org" != "your-org" → ❌ 403 Forbidden                      │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+**Implementation**: Your server should accept an `allowed_org` configuration option. Before processing requests, compare the `x-bt-org-name` header against this allowed value. Return 403 Forbidden if they don't match.
+
+### Security Best Practices
+
+| Practice | Recommendation |
+|----------|----------------|
+| **Enable org restriction** | Configure your server with an allowed org when exposing beyond localhost |
+| **Use HTTPS in production** | Protects auth tokens in transit |
+| **Bind to localhost for development** | Use `127.0.0.1` instead of `0.0.0.0` when developing locally |
+| **Consider network-level restrictions** | Firewall rules, VPN, or IP allowlists for additional security |
+| **Environment variables for secrets** | Don't hardcode org names; use environment variables |
+
+See your SDK's implementation guide for code examples of enabling org restriction.
+
+---
+
 ## Setup and Configuration
 
 This section explains how to expose your evaluation server and configure it in Braintrust. For the complete official guide, see the [Braintrust Remote Evaluations Documentation](https://www.braintrust.dev/docs/evaluate/remote-evals).
 
 ### Step 1: Expose Your Eval Server
 
-To make your evaluation accessible to Braintrust, run it with the `--dev` flag to start a local HTTP server:
+Your evaluation server must expose two HTTP endpoints:
 
-```bash
-# TypeScript
-npx braintrust eval path/to/eval.ts --dev
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/list` | GET | Returns available evaluators with their parameters and scorers |
+| `/eval` | POST | Runs an evaluation and streams results via SSE |
 
-# Python
-braintrust eval path/to/eval.py --dev
-
-# Ruby (using this SDK's remote server)
-bundle exec puma -C puma.rb
-```
-
-By default, the server starts at `http://localhost:8300`. You can customize the host and port:
+By default, servers should bind to `http://localhost:8300`. See your SDK's documentation for specific commands to start the server.
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--dev-host` | Host to bind the server to | `localhost` |
-| `--dev-port` | Port to bind the server to | `8300` |
+| Host | Network interface to bind to | `localhost` or `127.0.0.1` |
+| Port | Port to listen on | `8300` |
 
-> **Security Note**: Set `--dev-host` to `0.0.0.0` to bind to all interfaces, but be cautious about exposing beyond localhost in production environments.
+> **⚠️ Security Warning**: Binding to `0.0.0.0` exposes your server to all network interfaces. **Always enable org restriction** when exposing beyond localhost. See [Security Considerations](#security-considerations).
 
 ### Step 2: Configure Remote Eval Sources in Braintrust
 
@@ -652,6 +761,7 @@ Once your eval server is exposed and configured, use it from the Braintrust Play
 
 | Topic | Details |
 |-------|---------|
+| **🔒 Security** | **Enable org restriction** when exposing beyond localhost. See [Security Considerations](#security-considerations). |
 | **Dataset Handling** | The dataset defined in your remote eval is ignored. Datasets are managed through the playground UI. |
 | **Scorer Concatenation** | Scorers defined in remote evals are concatenated with any scorers configured in the playground. |
 | **Keep Server Running** | Your eval server must remain running while using the remote eval in the playground. |
@@ -663,6 +773,7 @@ Once your eval server is exposed and configured, use it from the Braintrust Play
 
 When building a remote eval server, ensure:
 
+- [ ] **🔒 Org Restriction**: Enable org restriction for public deployments (see [Security Considerations](#security-considerations))
 - [ ] **CORS**: Handle OPTIONS preflight, validate origins
 - [ ] **Auth Extraction**: Extract `x-bt-auth-token` and `x-bt-org-name`
 - [ ] **Login Delegation**: Create Braintrust State with forwarded credentials
@@ -678,6 +789,5 @@ When building a remote eval server, ensure:
 ## See Also
 
 - [Braintrust Remote Evaluations Documentation](https://www.braintrust.dev/docs/evaluate/remote-evals) - Official guide for setting up and running remote evals
-- [REMOTE_EVALS.md](./REMOTE_EVALS.md) - Implementation guide with code examples
-- [examples/remote_server/](../examples/remote_server/) - Working server implementation
+- [REMOTE_EVALS.md](./REMOTE_EVALS.md) - Ruby SDK implementation guide with code examples
 
