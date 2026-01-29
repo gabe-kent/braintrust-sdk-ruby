@@ -23,6 +23,8 @@ This is the official Ruby SDK for [Braintrust](https://www.braintrust.dev), for 
 - [Evals](#evals)
   - [Datasets](#datasets)
   - [Remote scorers](#remote-scorers)
+  - [Remote Evaluation / Playground Integration](#remote-evaluation--playground-integration)
+  - [Rails Integration](#rails-integration)
 - [Documentation](#documentation)
 - [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
@@ -286,6 +288,113 @@ Braintrust::Eval.run(
 ```
 
 See examples: [eval.rb](./examples/eval.rb), [dataset.rb](./examples/eval/dataset.rb), [remote_functions.rb](./examples/eval/remote_functions.rb)
+
+### Remote Evaluation / Playground Integration
+
+Define evaluators in Ruby and run them from the Braintrust playground. This allows you to use your existing Ruby code, Rails models, and services in evaluations.
+
+#### 1. Define an Evaluator
+
+```ruby
+# app/evaluators/my_eval.rb
+require "braintrust"
+require "braintrust/remote"
+
+Braintrust::Remote.evaluator("Customer Support Quality") do
+  # Data source - can be array, lambda, or dataset reference
+  data [
+    { input: "How do I reset my password?", expected: "Go to settings..." },
+    { input: "What's your refund policy?", expected: "We offer 30-day..." }
+  ]
+
+  # Task function - runs your AI/logic on each input
+  task do |input, hooks|
+    # Use hooks.parameters to access playground-configurable params
+    model = hooks.parameters[:model]
+    prompt = hooks.parameters[:system_prompt]
+
+    # Call your AI service
+    response = MyAIService.respond(input, model: model, prompt: prompt)
+    response.text
+  end
+
+  # Scorers - evaluate the output
+  scores [
+    ->(input:, output:, expected:, **) { output.include?(expected) ? 1.0 : 0.0 }
+  ]
+
+  # Parameters - configurable in Braintrust playground
+  parameters do
+    prompt :system_prompt,
+           default: { messages: [{ role: "system", content: "You are helpful." }] },
+           description: "System prompt for the AI"
+
+    string :model,
+           default: "gpt-4o",
+           description: "Model to use"
+
+    number :temperature,
+           default: 0.7,
+           min: 0.0,
+           max: 2.0,
+           description: "Sampling temperature"
+  end
+end
+```
+
+#### 2. Build a Server
+
+The gem provides PORO classes for defining evaluators. You'll need to build a simple HTTP server
+that exposes `/list` and `/eval` endpoints. See [docs/REMOTE_EVALS.md](./docs/REMOTE_EVALS.md) for
+complete guidance, including:
+
+- Minimal Rack server example
+- Rails integration
+- CORS configuration
+- SSE streaming
+
+Or check out the ready-to-use examples:
+
+```bash
+# Standalone Rack server
+cd examples/remote_server
+bundle install
+bundle exec puma -p 8300
+```
+
+#### 3. Connect from Braintrust Playground
+
+1. In Braintrust, go to your project → Configuration → Remote evals
+2. Add remote eval source: `http://localhost:8300`
+3. Open a playground, select "Remote eval" as task type
+4. Choose your evaluator and configure parameters
+
+### Rails Integration
+
+See [examples/remote_server/README.md](./examples/remote_server/README.md#rails-integration) for a complete Rails integration guide including:
+
+- Controller for `/braintrust/list` and `/braintrust/eval` endpoints
+- SSE streaming support
+- CORS configuration
+- Evaluator loading from `app/evaluators/`
+
+Your evaluators can use Rails models and services:
+
+```ruby
+# app/evaluators/ticket_quality_eval.rb
+Braintrust::Remote.evaluator("Ticket Resolution Quality") do
+  task do |input, hooks|
+    ticket = SupportTicket.new(question: input)
+    TicketResolver.new(model: hooks.parameters[:model]).resolve(ticket).response_text
+  end
+
+  scores [ResolutionQualityScorer]
+
+  parameters do
+    string :model, default: "gpt-4o"
+  end
+end
+```
 
 ## Documentation
 
